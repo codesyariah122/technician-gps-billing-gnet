@@ -1,0 +1,47 @@
+# Flutter files
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+android/.gradle/
+android/local.properties
+android/key.properties
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Pods/
+ios/.symlinks/
+ios/Runner/GeneratedPluginRegistrant.*
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.pem
+*.p12
+**/key.properties
+**/local.properties
+**/secrets.properties
+
+# Flutter and Dart
+.dart_tool/
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/app/build/
+android/build/
+
+# IDE
+.idea/
+*.iml
