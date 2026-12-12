@@ -20,7 +20,7 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(
     MaterialApp(
-      title: 'GNET Teknisi',
+      title: 'GNET Technician GPS',
       theme: ThemeData(
         colorSchemeSeed: const Color(0xff087f73),
         useMaterial3: true,
@@ -94,6 +94,7 @@ class _TechnicianAppState extends State<TechnicianApp> {
     setState(() {
       token = data['token'];
       name = data['name'];
+      email.text = data['email'] ?? '';
       server.text = data['server'];
       session = data['session'];
       pendingStop = session != null;
@@ -108,6 +109,7 @@ class _TechnicianAppState extends State<TechnicianApp> {
     value: jsonEncode({
       'token': token,
       'name': name,
+      'email': email.text.trim(),
       'server': server.text,
       'session': session,
     }),
@@ -360,6 +362,28 @@ class _TechnicianAppState extends State<TechnicianApp> {
         : 'Tracking dihentikan di HP. Stop server belum terkirim, periksa koneksi.';
   }
 
+  void showProfile() {
+    showModalBottomSheet<void>(context: context, showDragHandle: true, builder: (context) => SafeArea(child: Padding(padding: const EdgeInsets.all(24), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(name, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 16), Text('Peran: Teknisi GNET'),
+      const SizedBox(height: 8), Text('Email: ' + email.text.trim()),
+      const SizedBox(height: 8), Text('Server: ' + server.text.trim()),
+      const SizedBox(height: 8), Text(sharing ? 'Status: Berbagi lokasi aktif' : 'Status: Tidak sedang berbagi lokasi'),
+    ]))));
+  }
+
+  void showGpsDetails() {
+    final current = position;
+    showModalBottomSheet<void>(context: context, showDragHandle: true, builder: (context) => SafeArea(child: Padding(padding: const EdgeInsets.all(24), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const Text('Detail lokasi GPS', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 14), Text('GPS: ' + (gpsEnabled ? 'Aktif' : 'Tidak aktif')),
+      const SizedBox(height: 8), Text(current == null ? 'Koordinat: menunggu GPS' : 'Latitude: ' + current.latitude.toStringAsFixed(7)),
+      if (current != null) Text('Longitude: ' + current.longitude.toStringAsFixed(7)),
+      const SizedBox(height: 8), Text(current == null ? 'Akurasi: belum tersedia' : 'Akurasi: ±' + current.accuracy.toStringAsFixed(1) + ' meter'),
+      const SizedBox(height: 8), Text('Update terkirim: ' + (lastSent?.toLocal().toString() ?? 'belum ada')),
+      const SizedBox(height: 8), Text('Server: ' + status),
+    ]))));
+  }
   @override
   void dispose() {
     trackingSession?.haltLocally();
@@ -376,14 +400,13 @@ class _TechnicianAppState extends State<TechnicianApp> {
     final current = position;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('GNET Teknisi'),
+        title: const Text('GNET Technician GPS'),
         actions: [
-          if (token != null)
-            IconButton(
-              tooltip: 'Keluar',
-              onPressed: busy ? null : () => run(logout),
-              icon: const Icon(Icons.logout),
-            ),
+          if (token != null) ...[
+            IconButton(tooltip: 'Detail GPS', onPressed: showGpsDetails, icon: const Icon(Icons.my_location_outlined)),
+            IconButton(tooltip: 'Profil teknisi', onPressed: showProfile, icon: const Icon(Icons.account_circle_outlined)),
+            IconButton(tooltip: 'Keluar', onPressed: busy ? null : () => run(logout), icon: const Icon(Icons.logout)),
+          ],
         ],
       ),
       body: token == null
@@ -395,14 +418,21 @@ class _TechnicianAppState extends State<TechnicianApp> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Text(
-                        'Masuk untuk bertugas',
-                        style: TextStyle(
-                          fontSize: 26,
-                          fontWeight: FontWeight.bold,
-                        ),
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
+                        decoration: BoxDecoration(borderRadius: BorderRadius.circular(28), gradient: const LinearGradient(colors: [Color(0xffe4f4ec), Color(0xfff7fbf9)], begin: Alignment.topLeft, end: Alignment.bottomRight)),
+                        child: Column(children: [
+                          Image.asset('assets/gnet_logo.png', height: 142, fit: BoxFit.contain),
+                          const SizedBox(height: 6),
+                          const Text('Teknisi selalu terhubung', style: TextStyle(fontSize: 15, color: Color(0xff397466))),
+                          const SizedBox(height: 18),
+                          Container(width: double.infinity, padding: const EdgeInsets.all(20), decoration: BoxDecoration(color: const Color(0xff087f73), borderRadius: BorderRadius.circular(22)), child: const Row(children: [
+                            Icon(Icons.location_on_rounded, color: Colors.white, size: 38), SizedBox(width: 14),
+                            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Masuk untuk bertugas', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)), SizedBox(height: 4), Text('Bagikan lokasi hanya saat sesi kerja aktif.', style: TextStyle(color: Color(0xffd9f1e9)))])),
+                          ])),
+                        ]),
                       ),
-                      const SizedBox(height: 24),
+                      const SizedBox(height: 22),
                       TextField(
                         controller: server,
                         keyboardType: TextInputType.url,
