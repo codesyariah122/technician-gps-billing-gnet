@@ -17,6 +17,8 @@ class GpsTrackingSession {
     required this.onStatus,
     required this.onLocationStreamError,
     this.interval = const Duration(seconds: 15),
+    this.acquireInitialFix = false,
+    this.initialFixTimeout = const Duration(seconds: 12),
   });
 
   final String sessionId;
@@ -31,6 +33,8 @@ class GpsTrackingSession {
   final void Function(String) onStatus;
   final void Function() onLocationStreamError;
   final Duration interval;
+  final bool acquireInitialFix;
+  final Duration initialFixTimeout;
 
   bool isSharing = false;
   bool startRequestSent = false;
@@ -68,7 +72,22 @@ class GpsTrackingSession {
     );
     _timer = Timer.periodic(interval, (_) => unawaited(_refreshAndSend()));
     onStatus('Berbagi aktif. Menunggu koordinat GPS…');
-    if (cached != null) await _sendPosition(cached);
+    if (cached != null) {
+      await _sendPosition(cached);
+    } else if (acquireInitialFix) {
+      onStatus('Mencari koordinat GPS (maksimal 12 detik)…');
+      try {
+        final initial = await readCurrentPosition().timeout(initialFixTimeout);
+        if (isSharing) {
+          onPosition(initial);
+          await _sendPosition(initial);
+        }
+      } on Object {
+        if (isSharing) {
+          onStatus('Koordinat GPS belum tersedia. Mencoba lagi otomatis.');
+        }
+      }
+    }
   }
 
   Future<void> _refreshAndSend() async {

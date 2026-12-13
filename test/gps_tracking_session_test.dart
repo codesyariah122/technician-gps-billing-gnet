@@ -137,6 +137,38 @@ void main() {
   });
 
   test(
+    'initial GPS fix has a finite timeout and leaves sharing stoppable',
+    () async {
+      final statuses = <String>[];
+      final positions = StreamController<GpsCoordinate>.broadcast();
+      final session = GpsTrackingSession(
+        sessionId: 'timeout-session',
+        nextSequence: () => 1,
+        ensurePermissions: () async {},
+        isLocationServiceEnabled: () async => true,
+        readLastKnownPosition: () async => null,
+        readCurrentPosition: () => Completer<GpsCoordinate>().future,
+        watchPositions: () => positions.stream,
+        sendUpdate: (_) async => {'accepted': true},
+        onPosition: (_) {},
+        onStatus: statuses.add,
+        onLocationStreamError: () {},
+        acquireInitialFix: true,
+        initialFixTimeout: const Duration(milliseconds: 10),
+      );
+
+      await session.start(persistSession: () async {});
+      expect(session.isSharing, isTrue);
+      expect(
+        statuses,
+        contains('Koordinat GPS belum tersedia. Mencoba lagi otomatis.'),
+      );
+      await session.stop();
+      await positions.close();
+    },
+  );
+
+  test(
     'logout halts GPS and clears local credentials when server stop fails',
     () async {
       final events = <String>[];
