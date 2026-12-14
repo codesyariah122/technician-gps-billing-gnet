@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Lokasi diperlukan saat Anda memulai sesi berbagi GPS untuk tugas teknisi.</string>
+	<string>Lokasi diperlukan saat Anda memulai sesi berbagi GPS untuk tugas teknisi GNET.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Lokasi teknisi dikirim ke admin site hanya selama sesi berbagi lokasi aktif.</string>
+	<string>Lokasi Anda dapat dikirim kepada admin site GNET yang berwenang untuk memantau tugas lapangan hanya selama sesi berbagi GPS yang Anda mulai aktif, termasuk saat aplikasi berada di latar belakang.</string>
 	<key>UIBackgroundModes</key>
 	<array><string>location</string></array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>

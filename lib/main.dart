@@ -15,10 +15,14 @@ import 'package:uuid/uuid.dart';
 
 import 'gps_coordinate.dart';
 import 'gps_tracking_session.dart';
+import 'ios_gps_permission_flow.dart';
 import 'features/work_orders/work_order.dart';
 import 'features/work_orders/work_order_api.dart';
 import 'features/navigation/technician_workspace.dart';
 import 'technician_session_restore.dart';
+import 'technician_gps_api.dart';
+import 'technician_gps_identity.dart';
+import 'technician_gps_identity_refresh.dart';
 import 'user_facing_error.dart';
 
 void main() {
@@ -75,7 +79,20 @@ class _TechnicianAppState extends State<TechnicianApp>
   int workOrderPage = 1;
   int workOrderRequestGeneration = 0;
   String? workOrdersError;
-  String? siteName;
+  final TechnicianGpsSiteResolver siteContext = TechnicianGpsSiteResolver();
+  final TechnicianGpsApi technicianGpsApi = TechnicianGpsApi();
+  final TechnicianSessionGeneration sessionGeneration =
+      TechnicianSessionGeneration();
+  int gpsIdentityRequestSequence = 0;
+  int gpsIdentitySequenceOwner = -1;
+  bool backgroundLocationAuthorized = false;
+  bool logoutInProgress = false;
+
+  bool _ownsSession(int generation, String? expectedToken) =>
+      mounted &&
+      !logoutInProgress &&
+      sessionGeneration.owns(generation) &&
+      token == expectedToken;
 
   String get apiBaseUrl =>
       kReleaseMode ? 'https://billing.gnetnetwork.com' : server.text.trim();
@@ -112,17 +129,50 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (state == AppLifecycleState.resumed) {
       unawaited(refreshGpsStatus());
       unawaited(_refreshPermissionOnResume());
+      if (token != null) unawaited(refreshGpsIdentity());
     }
   }
 
   Future<void> _refreshPermissionOnResume() async {
-    if (token == null || trackingSession?.isSharing != true) return;
+    final ownerToken = token;
+    final ownerGeneration = sessionGeneration.current;
+    if (ownerToken == null ||
+        logoutInProgress ||
+        trackingSession?.isSharing != true)
+      return;
+    if (Platform.isIOS) {
+      final foregroundPermission = await Permission.locationWhenInUse.status;
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
+      if (!foregroundPermission.isGranted) {
+        await trackingSession?.haltLocally();
+        if (!_ownsSession(ownerGeneration, ownerToken)) return;
+        setState(() {
+          sharing = false;
+          pendingStop = true;
+          status =
+              'Izin lokasi dicabut. Pengiriman berhenti; periksa izin lalu tutup sesi.';
+        });
+        return;
+      }
+
+      backgroundLocationAuthorized =
+          (await Permission.locationAlways.status).isGranted;
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
+      if (!backgroundLocationAuthorized && mounted) {
+        setState(() {
+          status =
+              'Berbagi GPS aktif saat aplikasi terbuka. Izin latar belakang belum diaktifkan.';
+        });
+      }
+      return;
+    }
     final permission = await Geolocator.checkPermission();
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
     if (permission == LocationPermission.denied ||
         permission == LocationPermission.deniedForever ||
         (Platform.isAndroid && permission != LocationPermission.always)) {
       await trackingSession?.haltLocally();
-      if (!mounted) return;
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
       setState(() {
         sharing = false;
         pendingStop = true;
@@ -132,15 +182,86 @@ class _TechnicianAppState extends State<TechnicianApp>
     }
   }
 
+  Future<void> refreshGpsIdentity() async {
+    final currentToken = token;
+    if (currentToken == null || logoutInProgress) return;
+    final generation = sessionGeneration.current;
+    if (gpsIdentitySequenceOwner != generation) {
+      gpsIdentitySequenceOwner = generation;
+      gpsIdentityRequestSequence = 0;
+    }
+    final requestSequence = ++gpsIdentityRequestSequence;
+    bool isLatestRequest() =>
+        _ownsSession(generation, currentToken) &&
+        gpsIdentitySequenceOwner == generation &&
+        gpsIdentityRequestSequence == requestSequence;
+
+    await refreshTechnicianGpsIdentity(
+      loadStatus: () =>
+          technicianGpsApi.status(Uri.parse(apiBaseUrl), currentToken),
+      applyIdentity: (identity) async {
+        if (!isLatestRequest()) return;
+        setState(() {
+          name = identity.name;
+          siteContext.applyGpsIdentity(identity);
+        });
+        await save(generation: generation, isCurrent: isLatestRequest);
+      },
+      onSiteUnassigned: (_) async {
+        if (!isLatestRequest()) return;
+        await trackingSession?.haltLocally();
+        if (!isLatestRequest()) return;
+        setState(() {
+          sharing = false;
+          pendingStop = false;
+          session = null;
+          trackingSession = null;
+          position = null;
+          lastSent = null;
+          status = 'Penetapan site tidak aktif. Berbagi GPS dihentikan.';
+        });
+        await save(generation: generation, isCurrent: isLatestRequest);
+      },
+      onMalformed: (error) {
+        if (error.hasSiteContext && isLatestRequest()) {
+          setState(siteContext.markMalformedGpsSite);
+        }
+      },
+      onAuthorizationLost: (error) => _handleGpsAuthorizationLoss(
+        error.message,
+        expectedGeneration: generation,
+        expectedToken: currentToken,
+      ),
+      onFailure: (error) {
+        if (isLatestRequest()) {
+          setState(() => status = _safeErrorMessage(error));
+        }
+      },
+      isCurrent: () => _ownsSession(generation, currentToken),
+      isLatest: isLatestRequest,
+    );
+  }
+
   Future<void> retryGpsFix() async {
+    final ownerToken = token;
+    final ownerGeneration = sessionGeneration.current;
+    if (ownerToken == null || logoutInProgress) return;
     await refreshGpsStatus();
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
     if (!gpsEnabled)
       throw const TechnicianActionException(
         'Aktifkan layanan lokasi HP terlebih dahulu.',
       );
     var permission = await Geolocator.checkPermission();
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
     if (permission == LocationPermission.denied) {
+      if (Platform.isIOS) {
+        throw const TechnicianActionException(
+          'Tekan Mulai berbagi untuk meminta izin lokasi.',
+        );
+      }
       permission = await Geolocator.requestPermission();
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
     }
     if (permission == LocationPermission.deniedForever ||
         permission == LocationPermission.denied) {
@@ -157,7 +278,7 @@ class _TechnicianAppState extends State<TechnicianApp>
           timeLimit: Duration(seconds: 12),
         ),
       );
-      if (!mounted) return;
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
       setState(() {
         position = GpsCoordinate.fromPosition(fix);
         status = 'Koordinat GPS tersedia. Lokasi belum dibagikan.';
@@ -170,41 +291,65 @@ class _TechnicianAppState extends State<TechnicianApp>
   }
 
   Future<void> restore() async {
+    final initialGeneration = sessionGeneration.current;
+    int? restoredGeneration;
     await restoreTechnicianSession(
       readCredentials: () => storage.read(key: 'credentials'),
       applyCredentials: (data) {
-        if (!mounted) return;
+        if (!sessionGeneration.owns(initialGeneration) || !mounted) return;
+        restoredGeneration = sessionGeneration.advance();
         setState(() {
           token = data['token'];
           name = data['name'];
           email.text = data['email'] ?? '';
           server.text = data['server'];
           session = data['session'];
+          siteContext.clear();
           pendingStop = session != null;
           sharing = false;
           status = 'Siap bertugas. Tekan Mulai berbagi untuk mengirim lokasi.';
         });
       },
       closeStaleGpsSession: () => run(stop),
+      refreshGpsIdentity: refreshGpsIdentity,
       refreshAuthorizedWorkOrders: loadWorkOrders,
+      isCurrent: () => restoredGeneration == null
+          ? sessionGeneration.owns(initialGeneration)
+          : sessionGeneration.owns(restoredGeneration!),
     );
   }
 
-  Future<void> save() => storage.write(
-    key: 'credentials',
-    value: jsonEncode({
+  Future<void> save({int? generation, bool Function()? isCurrent}) {
+    final owner = generation ?? sessionGeneration.current;
+    final encoded = jsonEncode({
       'token': token,
       'name': name,
       'email': email.text.trim(),
       'server': apiBaseUrl,
       'session': session,
-    }),
-  );
+    });
+    return sessionGeneration.persist(
+      owner,
+      () => storage.write(key: 'credentials', value: encoded),
+      isCurrent: isCurrent,
+    );
+  }
+
+  Future<void> _deleteSavedCredentials(int generation) => sessionGeneration
+      .persist(generation, () => storage.delete(key: 'credentials'));
 
   Future<Map<String, dynamic>> post(
     String path,
-    Map<String, dynamic> data,
-  ) async {
+    Map<String, dynamic> data, {
+    int? ownerGeneration,
+    String? ownerToken,
+    bool loginRequest = false,
+  }) async {
+    final generation = ownerGeneration ?? sessionGeneration.current;
+    final requestToken = loginRequest ? null : (ownerToken ?? token);
+    if (!loginRequest && !_ownsSession(generation, requestToken)) {
+      throw const TechnicianActionException('Sesi login telah berubah.');
+    }
     final base = Uri.tryParse(apiBaseUrl);
     if (base == null ||
         base.scheme != 'https' ||
@@ -227,7 +372,9 @@ class _TechnicianAppState extends State<TechnicianApp>
       request.followRedirects = false;
       request.headers.contentType = ContentType.json;
       request.headers.set('Accept', 'application/json');
-      if (token != null) request.headers.set('Authorization', 'Bearer $token');
+      if (requestToken != null) {
+        request.headers.set('Authorization', 'Bearer $requestToken');
+      }
       request.write(jsonEncode(data));
       final response = await request.close().timeout(
         const Duration(seconds: 20),
@@ -236,6 +383,9 @@ class _TechnicianAppState extends State<TechnicianApp>
           .bind(response)
           .join()
           .timeout(const Duration(seconds: 20));
+      if (!loginRequest && !_ownsSession(generation, requestToken)) {
+        throw const TechnicianActionException('Sesi login telah berubah.');
+      }
       Map<String, dynamic>? decoded;
       if (body.trim().isNotEmpty) {
         try {
@@ -250,8 +400,15 @@ class _TechnicianAppState extends State<TechnicianApp>
           response.statusCode,
           body: decoded,
         );
-        if (response.statusCode == 401 || response.statusCode == 403) {
-          await _handleAuthenticationFailure(response.statusCode, message);
+        if (!loginRequest &&
+            (response.statusCode == 401 || response.statusCode == 403) &&
+            _ownsSession(generation, requestToken)) {
+          await _handleAuthenticationFailure(
+            response.statusCode,
+            message,
+            expectedGeneration: generation,
+            expectedToken: requestToken,
+          );
         }
         throw WorkOrderApiException(response.statusCode, message);
       }
@@ -279,9 +436,17 @@ class _TechnicianAppState extends State<TechnicianApp>
     }
   }
 
-  Future<void> _handleAuthenticationFailure(int code, String message) async {
+  Future<void> _handleAuthenticationFailure(
+    int code,
+    String message, {
+    required int expectedGeneration,
+    required String? expectedToken,
+  }) async {
+    if (!_ownsSession(expectedGeneration, expectedToken)) return;
+    final invalidatedGeneration = sessionGeneration.advance();
     workOrderRequestGeneration++;
     await trackingSession?.haltLocally();
+    if (!sessionGeneration.owns(invalidatedGeneration)) return;
     sharing = false;
     pendingStop = false;
     session = null;
@@ -295,17 +460,59 @@ class _TechnicianAppState extends State<TechnicianApp>
     lastSent = null;
     if (code == 401) {
       token = null;
-      siteName = null;
-      await storage.delete(key: 'credentials');
+      siteContext.clear();
+      await _deleteSavedCredentials(invalidatedGeneration);
     } else {
-      await save();
+      siteContext.clear();
+      await save(generation: invalidatedGeneration);
     }
-    if (mounted) setState(() => status = message);
+    if (mounted && sessionGeneration.owns(invalidatedGeneration)) {
+      setState(() => status = message);
+    }
   }
 
-  Future<void> _handleWorkOrderFailure(WorkOrderApiException error) async {
+  Future<void> _handleGpsAuthorizationLoss(
+    String message, {
+    required int expectedGeneration,
+    required String? expectedToken,
+  }) async {
+    if (!_ownsSession(expectedGeneration, expectedToken)) return;
+    final invalidatedGeneration = sessionGeneration.advance();
+    workOrderRequestGeneration++;
+    await trackingSession?.haltLocally();
+    if (!sessionGeneration.owns(invalidatedGeneration)) return;
+    sharing = false;
+    pendingStop = false;
+    session = null;
+    trackingSession = null;
+    token = null;
+    position = null;
+    lastSent = null;
+    siteContext.clear();
+    workOrders = [];
+    workOrderSummary = {};
+    workOrderPage = 1;
+    hasMoreWorkOrders = false;
+    workOrdersLoadingMore = false;
+    await _deleteSavedCredentials(invalidatedGeneration);
+    if (mounted && sessionGeneration.owns(invalidatedGeneration)) {
+      setState(() => status = message);
+    }
+  }
+
+  Future<void> _handleWorkOrderFailure(
+    WorkOrderApiException error, {
+    required int expectedGeneration,
+    required String? expectedToken,
+  }) async {
+    if (!_ownsSession(expectedGeneration, expectedToken)) return;
     if (error.statusCode == 401) {
-      await _handleAuthenticationFailure(401, error.message);
+      await _handleAuthenticationFailure(
+        401,
+        error.message,
+        expectedGeneration: expectedGeneration,
+        expectedToken: expectedToken,
+      );
       return;
     }
     if (error.statusCode == 403) {
@@ -315,12 +522,15 @@ class _TechnicianAppState extends State<TechnicianApp>
       workOrderPage = 1;
       hasMoreWorkOrders = false;
       workOrdersLoadingMore = false;
+      siteContext.clearLegacyFallback();
       if (mounted) setState(() => status = error.message);
     }
   }
 
   Future<void> loadWorkOrders() async {
-    if (token == null) return;
+    if (token == null || logoutInProgress) return;
+    final requestToken = token!;
+    final sessionOwner = sessionGeneration.current;
     final generation = ++workOrderRequestGeneration;
     if (mounted)
       setState(() {
@@ -333,21 +543,33 @@ class _TechnicianAppState extends State<TechnicianApp>
     try {
       final result = await workOrderApi.list(
         Uri.parse(apiBaseUrl),
-        token!,
+        requestToken,
         page: 1,
       );
       final page = WorkOrderPage.fromJson(result);
-      if (!mounted || generation != workOrderRequestGeneration) return;
+      if (!_ownsSession(sessionOwner, requestToken) ||
+          generation != workOrderRequestGeneration)
+        return;
       setState(() {
         workOrders = page.items;
         workOrderSummary = page.summary;
-        siteName = page.siteName;
+        siteContext.applyWorkOrderFallback(page.siteName);
         workOrderPage = page.currentPage;
         hasMoreWorkOrders = page.currentPage < page.lastPage;
       });
     } catch (error) {
-      if (error is WorkOrderApiException) await _handleWorkOrderFailure(error);
-      if (mounted && generation == workOrderRequestGeneration) {
+      if (!_ownsSession(sessionOwner, requestToken) ||
+          generation != workOrderRequestGeneration)
+        return;
+      if (error is WorkOrderApiException) {
+        await _handleWorkOrderFailure(
+          error,
+          expectedGeneration: sessionOwner,
+          expectedToken: requestToken,
+        );
+      }
+      if (_ownsSession(sessionOwner, requestToken) &&
+          generation == workOrderRequestGeneration) {
         setState(() => workOrdersError = _safeErrorMessage(error));
       }
     } finally {
@@ -358,7 +580,13 @@ class _TechnicianAppState extends State<TechnicianApp>
   }
 
   Future<void> loadMoreWorkOrders() async {
-    if (token == null || !hasMoreWorkOrders || workOrdersLoadingMore) return;
+    if (token == null ||
+        logoutInProgress ||
+        !hasMoreWorkOrders ||
+        workOrdersLoadingMore)
+      return;
+    final requestToken = token!;
+    final sessionOwner = sessionGeneration.current;
     final generation = workOrderRequestGeneration;
     setState(() {
       workOrdersLoadingMore = true;
@@ -367,10 +595,12 @@ class _TechnicianAppState extends State<TechnicianApp>
     try {
       final result = await workOrderApi.list(
         Uri.parse(apiBaseUrl),
-        token!,
+        requestToken,
         page: workOrderPage + 1,
       );
-      if (!mounted || generation != workOrderRequestGeneration) return;
+      if (!_ownsSession(sessionOwner, requestToken) ||
+          generation != workOrderRequestGeneration)
+        return;
       final page = WorkOrderPage.fromJson(result);
       final additions = page.items;
       final ids = workOrders.map((order) => order.id).toSet();
@@ -383,8 +613,18 @@ class _TechnicianAppState extends State<TechnicianApp>
         hasMoreWorkOrders = page.currentPage < page.lastPage;
       });
     } catch (error) {
-      if (error is WorkOrderApiException) await _handleWorkOrderFailure(error);
-      if (mounted && generation == workOrderRequestGeneration) {
+      if (!_ownsSession(sessionOwner, requestToken) ||
+          generation != workOrderRequestGeneration)
+        return;
+      if (error is WorkOrderApiException) {
+        await _handleWorkOrderFailure(
+          error,
+          expectedGeneration: sessionOwner,
+          expectedToken: requestToken,
+        );
+      }
+      if (_ownsSession(sessionOwner, requestToken) &&
+          generation == workOrderRequestGeneration) {
         setState(() => workOrdersError = _safeErrorMessage(error));
       }
     } finally {
@@ -398,18 +638,28 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (token == null) {
       throw const TechnicianActionException('Sesi login tidak tersedia.');
     }
+    final requestToken = token!;
+    final sessionOwner = sessionGeneration.current;
     try {
       final result = await workOrderApi.detail(
         Uri.parse(apiBaseUrl),
-        token!,
+        requestToken,
         order.id,
       );
+      if (!_ownsSession(sessionOwner, requestToken)) {
+        throw const TechnicianActionException('Sesi login telah berubah.');
+      }
       return WorkOrder.fromJson(result['data'] as Map<String, dynamic>);
     } on WorkOrderApiException catch (error) {
+      if (!_ownsSession(sessionOwner, requestToken)) rethrow;
       if (error.statusCode == 404 && mounted) {
         setState(() => workOrders.removeWhere((item) => item.id == order.id));
       }
-      await _handleWorkOrderFailure(error);
+      await _handleWorkOrderFailure(
+        error,
+        expectedGeneration: sessionOwner,
+        expectedToken: requestToken,
+      );
       rethrow;
     }
   }
@@ -418,14 +668,22 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (token == null) {
       throw const TechnicianActionException('Sesi login tidak tersedia.');
     }
+    final requestToken = token!;
+    final sessionOwner = sessionGeneration.current;
     try {
-      await workOrderApi.accept(Uri.parse(apiBaseUrl), token!, order.id);
+      await workOrderApi.accept(Uri.parse(apiBaseUrl), requestToken, order.id);
+      if (!_ownsSession(sessionOwner, requestToken)) return;
       await loadWorkOrders();
     } on WorkOrderApiException catch (error) {
+      if (!_ownsSession(sessionOwner, requestToken)) rethrow;
       if (error.statusCode == 404 && mounted) {
         setState(() => workOrders.removeWhere((item) => item.id == order.id));
       }
-      await _handleWorkOrderFailure(error);
+      await _handleWorkOrderFailure(
+        error,
+        expectedGeneration: sessionOwner,
+        expectedToken: requestToken,
+      );
       rethrow;
     }
   }
@@ -438,30 +696,42 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (token == null) {
       throw const TechnicianActionException('Sesi login tidak tersedia.');
     }
+    final requestToken = token!;
+    final sessionOwner = sessionGeneration.current;
     try {
       await workOrderApi.transition(
         Uri.parse(apiBaseUrl),
-        token!,
+        requestToken,
         order.id,
         next,
         notes: notes,
       );
+      if (!_ownsSession(sessionOwner, requestToken)) return;
       await loadWorkOrders();
     } on WorkOrderApiException catch (error) {
+      if (!_ownsSession(sessionOwner, requestToken)) rethrow;
       if (error.statusCode == 404 && mounted) {
         setState(() => workOrders.removeWhere((item) => item.id == order.id));
       }
-      await _handleWorkOrderFailure(error);
+      await _handleWorkOrderFailure(
+        error,
+        expectedGeneration: sessionOwner,
+        expectedToken: requestToken,
+      );
       rethrow;
     }
   }
 
   Future<void> run(Future<void> Function() action) async {
     setState(() => busy = true);
+    final operation = action();
+    final ownerGeneration = sessionGeneration.current;
     try {
-      await action();
+      await operation;
     } catch (error) {
-      if (mounted) setState(() => status = _safeErrorMessage(error));
+      if (mounted && sessionGeneration.owns(ownerGeneration)) {
+        setState(() => status = _safeErrorMessage(error));
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -470,16 +740,35 @@ class _TechnicianAppState extends State<TechnicianApp>
   String _safeErrorMessage(Object error) => userFacingErrorMessage(error);
 
   Future<void> login() async {
-    final result = await post('login', {
-      'email': email.text.trim(),
-      'password': password.text,
-    });
-    token = result['token'] as String;
-    name = result['name'] as String;
+    logoutInProgress = false;
+    final generation = sessionGeneration.advance();
+    workOrderRequestGeneration++;
+    final result = await post(
+      'login',
+      {'email': email.text.trim(), 'password': password.text},
+      ownerGeneration: generation,
+      ownerToken: null,
+      loginRequest: true,
+    );
+    if (!mounted || !sessionGeneration.owns(generation)) return;
+    final identity = TechnicianGpsIdentity.fromJson(result);
+    final rawToken = result['token'];
+    if (rawToken is! String || rawToken.isEmpty) {
+      throw const TechnicianGpsIdentityException(
+        'Respons login tidak valid. Silakan coba lagi.',
+      );
+    }
+    await trackingSession?.haltLocally();
+    if (!mounted || !sessionGeneration.owns(generation)) return;
+    token = rawToken;
+    name = identity.name;
+    siteContext.clear();
+    siteContext.applyGpsIdentity(identity);
     session = null;
     pendingStop = false;
     password.clear();
-    await save();
+    await save(generation: generation);
+    if (!_ownsSession(generation, rawToken)) return;
     status = 'Siap bertugas. Lokasi dibagikan hanya selama sesi aktif.';
     await loadWorkOrders();
   }
@@ -498,6 +787,25 @@ class _TechnicianAppState extends State<TechnicianApp>
         'Aktifkan layanan lokasi HP terlebih dahulu.',
       );
     gpsEnabled = true;
+    if (Platform.isIOS) {
+      final flow = IosGpsPermissionFlow(
+        isLocationServiceEnabled: Geolocator.isLocationServiceEnabled,
+        checkWhenInUse: () async =>
+            _iosPermissionState(await Permission.locationWhenInUse.status),
+        requestWhenInUse: () async =>
+            _iosPermissionState(await Permission.locationWhenInUse.request()),
+        openAppSettings: () async {
+          await Geolocator.openAppSettings();
+        },
+        hasAlwaysPermission: () async =>
+            (await Permission.locationAlways.status).isGranted,
+        explainBackgroundAccess: _confirmIosBackgroundAccess,
+        requestAlways: () async =>
+            _iosPermissionState(await Permission.locationAlways.request()),
+      );
+      backgroundLocationAuthorized = await flow.requestForUserStartedSharing();
+      return;
+    }
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied)
       permission = await Geolocator.requestPermission();
@@ -515,29 +823,50 @@ class _TechnicianAppState extends State<TechnicianApp>
     }
   }
 
-  Future<void> start() async {
-    if (pendingStop) await stop();
-    session = const Uuid().v4();
-    final LocationSettings settings = Platform.isAndroid
-        ? AndroidSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 0,
-            intervalDuration: const Duration(seconds: 15),
-            foregroundNotificationConfig: const ForegroundNotificationConfig(
-              notificationTitle: 'GNET • Berbagi lokasi aktif',
-              notificationText:
-                  'Lokasi dikirim ke admin billing. Buka aplikasi untuk berhenti.',
-              enableWakeLock: true,
+  IosLocationPermissionState _iosPermissionState(PermissionStatus status) {
+    if (status.isGranted) return IosLocationPermissionState.granted;
+    if (status.isRestricted) return IosLocationPermissionState.restricted;
+    if (status.isPermanentlyDenied) {
+      return IosLocationPermissionState.permanentlyDenied;
+    }
+    return IosLocationPermissionState.denied;
+  }
+
+  Future<bool> _confirmIosBackgroundAccess() async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Berbagi lokasi di latar belakang'),
+          content: const Text(
+            'Izin Selalu membantu admin GNET memantau tugas lapangan saat layar terkunci. Lokasi hanya dikirim selama Anda memulai sesi berbagi GPS dan dapat dihentikan kapan saja.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Hanya saat aplikasi terbuka'),
             ),
-          )
-        : AppleSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 0,
-            activityType: ActivityType.otherNavigation,
-            pauseLocationUpdatesAutomatically: false,
-            showBackgroundLocationIndicator: true,
-            allowBackgroundLocationUpdates: true,
-          );
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Lanjutkan'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+
+  Future<void> start() async {
+    if (logoutInProgress) {
+      throw const TechnicianActionException('Sesi sedang ditutup.');
+    }
+    final ownerToken = token;
+    if (ownerToken == null) {
+      throw const TechnicianActionException('Sesi login tidak tersedia.');
+    }
+    final ownerGeneration = sessionGeneration.current;
+    if (pendingStop) await stop();
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
+    backgroundLocationAuthorized = false;
+    session = const Uuid().v4();
     final currentSession = session!;
     late final GpsTrackingSession tracking;
     tracking = GpsTrackingSession(
@@ -546,7 +875,13 @@ class _TechnicianAppState extends State<TechnicianApp>
       ensurePermissions: ensureTrackingPermissions,
       isLocationServiceEnabled: Geolocator.isLocationServiceEnabled,
       readLastKnownPosition: () async {
+        if (!_ownsSession(ownerGeneration, ownerToken)) {
+          throw const TechnicianActionException('Sesi login telah berubah.');
+        }
         final fix = await Geolocator.getLastKnownPosition();
+        if (!_ownsSession(ownerGeneration, ownerToken)) {
+          throw const TechnicianActionException('Sesi login telah berubah.');
+        }
         return fix == null ? null : GpsCoordinate.fromPosition(fix);
       },
       readCurrentPosition: () async => GpsCoordinate.fromPosition(
@@ -559,20 +894,28 @@ class _TechnicianAppState extends State<TechnicianApp>
       ),
       acquireInitialFix: true,
       watchPositions: () => Geolocator.getPositionStream(
-        locationSettings: settings,
+        locationSettings: _locationSettings(),
       ).map(GpsCoordinate.fromPosition),
-      sendUpdate: (payload) => post('update', payload),
+      sendUpdate: (payload) => post(
+        'update',
+        payload,
+        ownerGeneration: ownerGeneration,
+        ownerToken: ownerToken,
+      ),
       onPosition: (fix) {
-        if (mounted) setState(() => position = fix);
+        if (_ownsSession(ownerGeneration, ownerToken)) {
+          setState(() => position = fix);
+        }
       },
       onStatus: (message) {
-        if (!mounted) return;
+        if (!_ownsSession(ownerGeneration, ownerToken)) return;
         setState(() {
           status = message;
           lastSent = tracking.lastSent;
         });
       },
       onLocationStreamError: () {
+        if (!_ownsSession(ownerGeneration, ownerToken)) return;
         pendingStop = true;
         sharing = false;
         if (mounted) {
@@ -585,46 +928,86 @@ class _TechnicianAppState extends State<TechnicianApp>
     );
     trackingSession = tracking;
     try {
-      await tracking.start(persistSession: save);
+      await tracking.start(
+        persistSession: () => save(generation: ownerGeneration),
+      );
+      if (!_ownsSession(ownerGeneration, ownerToken)) {
+        await tracking.haltLocally();
+        return;
+      }
       sharing = tracking.isSharing;
       pendingStop = false;
+      if (Platform.isIOS && !backgroundLocationAuthorized) {
+        status =
+            'Berbagi GPS aktif saat aplikasi terbuka. Izin latar belakang belum diaktifkan.';
+      }
       if (mounted) setState(() {});
     } catch (_) {
       await tracking.haltLocally();
+      if (!_ownsSession(ownerGeneration, ownerToken)) return;
       if (tracking.startRequestSent) {
         pendingStop = true;
-        await save();
+        await save(generation: ownerGeneration);
       } else {
         session = null;
         trackingSession = null;
-        await save();
+        await save(generation: ownerGeneration);
       }
       rethrow;
     }
   }
 
+  LocationSettings _locationSettings() => Platform.isAndroid
+      ? AndroidSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 0,
+          intervalDuration: const Duration(seconds: 15),
+          foregroundNotificationConfig: const ForegroundNotificationConfig(
+            notificationTitle: 'GNET • Berbagi lokasi aktif',
+            notificationText:
+                'Lokasi dikirim ke admin billing. Buka aplikasi untuk berhenti.',
+            enableWakeLock: true,
+          ),
+        )
+      : AppleSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 0,
+          activityType: ActivityType.otherNavigation,
+          pauseLocationUpdatesAutomatically: false,
+          showBackgroundLocationIndicator: backgroundLocationAuthorized,
+          allowBackgroundLocationUpdates: backgroundLocationAuthorized,
+        );
+
   Future<void> stop() async {
+    final ownerToken = token;
+    final ownerGeneration = sessionGeneration.current;
     sharing = false;
     pendingStop = true;
     final active = trackingSession;
     if (active != null) {
       await active.stop();
     } else if (session != null) {
-      await post('update', {
-        'action': 'stop',
-        'session_id': session,
-        'sequence': ++sequence,
-      });
+      await post(
+        'update',
+        {'action': 'stop', 'session_id': session, 'sequence': ++sequence},
+        ownerGeneration: ownerGeneration,
+        ownerToken: ownerToken,
+      );
     }
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
     pendingStop = false;
     session = null;
     trackingSession = null;
     lastSent = null;
-    await save();
+    await save(generation: ownerGeneration);
+    if (!_ownsSession(ownerGeneration, ownerToken)) return;
     status = 'Berbagi lokasi berhenti.';
   }
 
   Future<void> logout() async {
+    final logoutGeneration = sessionGeneration.advance();
+    logoutInProgress = true;
+    workOrderRequestGeneration++;
     final active = trackingSession;
     final logoutToken = token;
     final serverStopped = await stopAndLogout(
@@ -636,8 +1019,10 @@ class _TechnicianAppState extends State<TechnicianApp>
         if (logoutToken != null)
           await workOrderApi.logout(Uri.parse(apiBaseUrl), logoutToken);
       },
-      clearLocalCredentials: () => storage.delete(key: 'credentials'),
+      clearLocalCredentials: () => _deleteSavedCredentials(logoutGeneration),
     );
+    if (!mounted || !sessionGeneration.owns(logoutGeneration)) return;
+    logoutInProgress = false;
     token = null;
     session = null;
     pendingStop = false;
@@ -648,7 +1033,7 @@ class _TechnicianAppState extends State<TechnicianApp>
     workOrders = [];
     workOrderSummary = {};
     workOrdersError = null;
-    siteName = null;
+    siteContext.clear();
     workOrderPage = 1;
     hasMoreWorkOrders = false;
     status = serverStopped
@@ -674,7 +1059,7 @@ class _TechnicianAppState extends State<TechnicianApp>
       return TechnicianWorkspace(
         name: name,
         email: email.text.trim(),
-        siteName: siteName,
+        siteName: siteContext.site?.name,
         gpsEnabled: gpsEnabled,
         sharing: sharing,
         busy: busy,
