@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'work_order.dart';
+
 class WorkOrderApiException implements Exception {
   const WorkOrderApiException(this.statusCode, this.message);
 
@@ -36,6 +38,83 @@ class WorkOrderApiException implements Exception {
           return 'Server billing sedang bermasalah. Coba lagi nanti.';
         return 'Permintaan gagal ($statusCode). Coba lagi.';
     }
+  }
+}
+
+class WorkOrderPage {
+  const WorkOrderPage({
+    required this.items,
+    required this.summary,
+    required this.currentPage,
+    required this.lastPage,
+    required this.siteName,
+  });
+
+  final List<WorkOrder> items;
+  final Map<String, dynamic> summary;
+  final int currentPage;
+  final int lastPage;
+  final String? siteName;
+
+  factory WorkOrderPage.fromJson(Map<String, dynamic> json) {
+    final rawData = json['data'];
+    final rawSummary = json['summary'];
+    final rawTechnician = json['technician'];
+    if (rawData is! List ||
+        rawData.any((row) => row is! Map<String, dynamic>) ||
+        !(rawSummary is Map<String, dynamic> ||
+            (rawSummary is List && rawSummary.isEmpty)) ||
+        (rawTechnician != null && rawTechnician is! Map<String, dynamic>)) {
+      throw const WorkOrderApiException(
+        0,
+        'Respons daftar tugas tidak valid. Coba lagi.',
+      );
+    }
+    final currentPage = _pageNumber(json['current_page'], 1);
+    final lastPage = _pageNumber(json['last_page'], currentPage);
+    final technician = rawTechnician as Map<String, dynamic>?;
+    final rawSite = technician?['site_name'];
+    if ((rawSite != null && rawSite is! String) ||
+        (rawSummary is Map &&
+            rawSummary.values.any((value) => value is! num))) {
+      throw const WorkOrderApiException(
+        0,
+        'Respons profil teknisi tidak valid. Coba lagi.',
+      );
+    }
+    try {
+      return WorkOrderPage(
+        items: rawData
+            .cast<Map<String, dynamic>>()
+            .map(WorkOrder.fromJson)
+            .toList(),
+        summary: rawSummary is Map<String, dynamic> ? rawSummary : const {},
+        currentPage: currentPage,
+        lastPage: lastPage,
+        siteName: rawSite as String?,
+      );
+    } on WorkOrderApiException {
+      rethrow;
+    } catch (_) {
+      throw const WorkOrderApiException(
+        0,
+        'Data tugas tidak valid. Muat ulang data.',
+      );
+    }
+  }
+
+  static int _pageNumber(Object? value, int fallback) {
+    if (value == null) return fallback;
+    if (value is! num ||
+        !value.isFinite ||
+        value < 1 ||
+        value != value.round()) {
+      throw const WorkOrderApiException(
+        0,
+        'Informasi halaman tugas tidak valid. Coba lagi.',
+      );
+    }
+    return value.toInt();
   }
 }
 

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../gps_coordinate.dart';
 import '../work_orders/work_order.dart';
+import '../../user_facing_error.dart';
 
 class TechnicianWorkspace extends StatefulWidget {
   const TechnicianWorkspace({
@@ -156,27 +157,46 @@ class _HomePage extends StatelessWidget {
                   if (widget.siteName != null && widget.siteName!.isNotEmpty)
                     Text('Site ${widget.siteName}'),
                   const SizedBox(height: 12),
-                  Row(
+                  Column(
                     children: [
-                      Icon(
-                        widget.gpsEnabled ? Icons.gps_fixed : Icons.gps_off,
-                        color: widget.gpsEnabled ? Colors.green : Colors.red,
+                      Row(
+                        children: [
+                          Icon(
+                            widget.gpsEnabled ? Icons.gps_fixed : Icons.gps_off,
+                            color: widget.gpsEnabled
+                                ? Colors.green
+                                : Colors.red,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              widget.gpsEnabled
+                                  ? 'GPS aktif'
+                                  : 'GPS tidak aktif',
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 8),
-                      Text(widget.gpsEnabled ? 'GPS aktif' : 'GPS tidak aktif'),
-                      const Spacer(),
-                      Icon(
-                        widget.sharing ? Icons.cloud_upload : Icons.cloud_off,
-                        color: widget.sharing ? Colors.green : Colors.blueGrey,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          widget.sharing
-                              ? 'Berbagi lokasi aktif'
-                              : 'Berbagi lokasi berhenti',
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                      Row(
+                        children: [
+                          Icon(
+                            widget.sharing
+                                ? Icons.cloud_upload
+                                : Icons.cloud_off,
+                            color: widget.sharing
+                                ? Colors.green
+                                : Colors.blueGrey,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              widget.sharing
+                                  ? 'Berbagi lokasi aktif'
+                                  : 'Berbagi lokasi berhenti',
+                              softWrap: true,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -196,6 +216,7 @@ class _HomePage extends StatelessWidget {
                       widget.sharing
                           ? 'Berhenti berbagi lokasi'
                           : 'Mulai berbagi lokasi',
+                      softWrap: true,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -454,11 +475,9 @@ class _WorkOrdersPage extends StatelessWidget {
       await action;
     } catch (error) {
       if (context.mounted)
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(error.toString().replaceFirst('Exception: ', '')),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(userFacingErrorMessage(error))));
     }
   }
 }
@@ -712,15 +731,15 @@ class _OperationalMapPageState extends State<_OperationalMapPage> {
                 Text(
                   'GPS ${widget.widget.gpsEnabled ? 'aktif' : 'tidak aktif'} · akurasi ±${widget.widget.position!.accuracy.round()} m',
                 ),
-              Row(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: Text(
-                      widget.widget.sharing
-                          ? 'Lokasi dibagikan ke admin'
-                          : 'Lokasi tidak dibagikan',
-                    ),
+                  Text(
+                    widget.widget.sharing
+                        ? 'Lokasi dibagikan ke admin'
+                        : 'Lokasi tidak dibagikan',
                   ),
+                  const SizedBox(height: 6),
                   FilledButton(
                     onPressed: widget.widget.busy
                         ? null

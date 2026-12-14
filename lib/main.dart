@@ -18,6 +18,8 @@ import 'gps_tracking_session.dart';
 import 'features/work_orders/work_order.dart';
 import 'features/work_orders/work_order_api.dart';
 import 'features/navigation/technician_workspace.dart';
+import 'technician_session_restore.dart';
+import 'user_facing_error.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -133,14 +135,16 @@ class _TechnicianAppState extends State<TechnicianApp>
   Future<void> retryGpsFix() async {
     await refreshGpsStatus();
     if (!gpsEnabled)
-      throw Exception('Aktifkan layanan lokasi HP terlebih dahulu.');
+      throw const TechnicianActionException(
+        'Aktifkan layanan lokasi HP terlebih dahulu.',
+      );
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
     }
     if (permission == LocationPermission.deniedForever ||
         permission == LocationPermission.denied) {
-      throw Exception(
+      throw const TechnicianActionException(
         'Izin lokasi belum tersedia. Periksa pengaturan aplikasi.',
       );
     }
@@ -159,31 +163,31 @@ class _TechnicianAppState extends State<TechnicianApp>
         status = 'Koordinat GPS tersedia. Lokasi belum dibagikan.';
       });
     } on TimeoutException {
-      throw Exception(
+      throw const TechnicianActionException(
         'GPS belum mendapat koordinat. Coba pindah ke area terbuka lalu ulangi.',
       );
     }
   }
 
   Future<void> restore() async {
-    final saved = await storage.read(key: 'credentials');
-    if (saved == null || !mounted) return;
-    final data = jsonDecode(saved) as Map<String, dynamic>;
-    setState(() {
-      token = data['token'];
-      name = data['name'];
-      email.text = data['email'] ?? '';
-      server.text = data['server'];
-      session = data['session'];
-      pendingStop = session != null;
-      status = 'Siap bertugas. Tekan Mulai berbagi untuk mengirim lokasi.';
-    });
-    // A previous process may have ended while sharing. Explicitly close that session.
-    if (pendingStop) {
-      await run(stop);
-    } else {
-      await loadWorkOrders();
-    }
+    await restoreTechnicianSession(
+      readCredentials: () => storage.read(key: 'credentials'),
+      applyCredentials: (data) {
+        if (!mounted) return;
+        setState(() {
+          token = data['token'];
+          name = data['name'];
+          email.text = data['email'] ?? '';
+          server.text = data['server'];
+          session = data['session'];
+          pendingStop = session != null;
+          sharing = false;
+          status = 'Siap bertugas. Tekan Mulai berbagi untuk mengirim lokasi.';
+        });
+      },
+      closeStaleGpsSession: () => run(stop),
+      refreshAuthorizedWorkOrders: loadWorkOrders,
+    );
   }
 
   Future<void> save() => storage.write(
@@ -208,7 +212,9 @@ class _TechnicianAppState extends State<TechnicianApp>
         base.userInfo.isNotEmpty ||
         base.hasQuery ||
         base.hasFragment) {
-      throw Exception('Masukkan alamat HTTPS billing yang valid.');
+      throw const TechnicianActionException(
+        'Masukkan alamat HTTPS billing yang valid.',
+      );
     }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
@@ -330,25 +336,19 @@ class _TechnicianAppState extends State<TechnicianApp>
         token!,
         page: 1,
       );
-      final rows = result['data'] as List<dynamic>? ?? const [];
-      final technician = result['technician'] as Map<String, dynamic>?;
+      final page = WorkOrderPage.fromJson(result);
       if (!mounted || generation != workOrderRequestGeneration) return;
       setState(() {
-        workOrders = rows
-            .whereType<Map<String, dynamic>>()
-            .map(WorkOrder.fromJson)
-            .toList();
-        workOrderSummary = result['summary'] as Map<String, dynamic>? ?? {};
-        siteName = technician?['site_name'] as String?;
-        workOrderPage = (result['current_page'] as num?)?.toInt() ?? 1;
-        hasMoreWorkOrders =
-            workOrderPage <
-            ((result['last_page'] as num?)?.toInt() ?? workOrderPage);
+        workOrders = page.items;
+        workOrderSummary = page.summary;
+        siteName = page.siteName;
+        workOrderPage = page.currentPage;
+        hasMoreWorkOrders = page.currentPage < page.lastPage;
       });
     } catch (error) {
       if (error is WorkOrderApiException) await _handleWorkOrderFailure(error);
       if (mounted && generation == workOrderRequestGeneration) {
-        setState(() => workOrdersError = error.toString());
+        setState(() => workOrdersError = _safeErrorMessage(error));
       }
     } finally {
       if (mounted && generation == workOrderRequestGeneration) {
@@ -371,26 +371,21 @@ class _TechnicianAppState extends State<TechnicianApp>
         page: workOrderPage + 1,
       );
       if (!mounted || generation != workOrderRequestGeneration) return;
-      final rows = result['data'] as List<dynamic>? ?? const [];
-      final additions = rows.whereType<Map<String, dynamic>>().map(
-        WorkOrder.fromJson,
-      );
+      final page = WorkOrderPage.fromJson(result);
+      final additions = page.items;
       final ids = workOrders.map((order) => order.id).toSet();
       setState(() {
         workOrders = [
           ...workOrders,
           ...additions.where((order) => ids.add(order.id)),
         ];
-        workOrderPage =
-            (result['current_page'] as num?)?.toInt() ?? workOrderPage + 1;
-        hasMoreWorkOrders =
-            workOrderPage <
-            ((result['last_page'] as num?)?.toInt() ?? workOrderPage);
+        workOrderPage = page.currentPage;
+        hasMoreWorkOrders = page.currentPage < page.lastPage;
       });
     } catch (error) {
       if (error is WorkOrderApiException) await _handleWorkOrderFailure(error);
       if (mounted && generation == workOrderRequestGeneration) {
-        setState(() => workOrdersError = error.toString());
+        setState(() => workOrdersError = _safeErrorMessage(error));
       }
     } finally {
       if (mounted && generation == workOrderRequestGeneration) {
@@ -400,7 +395,9 @@ class _TechnicianAppState extends State<TechnicianApp>
   }
 
   Future<WorkOrder> loadWorkOrderDetail(WorkOrder order) async {
-    if (token == null) throw Exception('Sesi login tidak tersedia.');
+    if (token == null) {
+      throw const TechnicianActionException('Sesi login tidak tersedia.');
+    }
     try {
       final result = await workOrderApi.detail(
         Uri.parse(apiBaseUrl),
@@ -418,7 +415,9 @@ class _TechnicianAppState extends State<TechnicianApp>
   }
 
   Future<void> acceptWorkOrder(WorkOrder order) async {
-    if (token == null) throw Exception('Sesi login tidak tersedia.');
+    if (token == null) {
+      throw const TechnicianActionException('Sesi login tidak tersedia.');
+    }
     try {
       await workOrderApi.accept(Uri.parse(apiBaseUrl), token!, order.id);
       await loadWorkOrders();
@@ -436,7 +435,9 @@ class _TechnicianAppState extends State<TechnicianApp>
     String next,
     String? notes,
   ) async {
-    if (token == null) throw Exception('Sesi login tidak tersedia.');
+    if (token == null) {
+      throw const TechnicianActionException('Sesi login tidak tersedia.');
+    }
     try {
       await workOrderApi.transition(
         Uri.parse(apiBaseUrl),
@@ -460,14 +461,13 @@ class _TechnicianAppState extends State<TechnicianApp>
     try {
       await action();
     } catch (error) {
-      if (mounted)
-        setState(
-          () => status = error.toString().replaceFirst('Exception: ', ''),
-        );
+      if (mounted) setState(() => status = _safeErrorMessage(error));
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
+
+  String _safeErrorMessage(Object error) => userFacingErrorMessage(error);
 
   Future<void> login() async {
     final result = await post('login', {
@@ -488,13 +488,15 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (Platform.isAndroid) {
       final notificationStatus = await Permission.notification.request();
       if (!notificationStatus.isGranted) {
-        throw Exception(
+        throw const TechnicianActionException(
           'Izinkan notifikasi agar status berbagi GPS terlihat saat aktif.',
         );
       }
     }
     if (!await Geolocator.isLocationServiceEnabled())
-      throw Exception('Aktifkan layanan lokasi HP terlebih dahulu.');
+      throw const TechnicianActionException(
+        'Aktifkan layanan lokasi HP terlebih dahulu.',
+      );
     gpsEnabled = true;
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied)
@@ -502,12 +504,14 @@ class _TechnicianAppState extends State<TechnicianApp>
     if (permission == LocationPermission.deniedForever ||
         (Platform.isAndroid && permission != LocationPermission.always)) {
       await Geolocator.openAppSettings();
-      throw Exception(
+      throw const TechnicianActionException(
         'Izinkan lokasi sepanjang waktu di pengaturan aplikasi, lalu kembali dan mulai berbagi lagi.',
       );
     }
     if (permission == LocationPermission.denied) {
-      throw Exception('Izinkan akses lokasi untuk mulai berbagi GPS.');
+      throw const TechnicianActionException(
+        'Izinkan akses lokasi untuk mulai berbagi GPS.',
+      );
     }
   }
 
